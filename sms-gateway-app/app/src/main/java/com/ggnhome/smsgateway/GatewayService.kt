@@ -13,16 +13,22 @@ import android.os.IBinder
 import android.os.PowerManager
 import android.telephony.SmsManager
 import org.json.JSONObject
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
-// Each service normally sends queued SMS from this SIM. For GGN Home only, the admin can switch OTPs to app-preview mode;
-// in that mode this phone displays the OTP and does not send that OTP as an SMS.
+// The service is awake only while there is something to do. Every message arrives through the Stashr server (the websites hand
+// their SMS to it): the service holds one request open on Stashr ("long poll", ~25 seconds, answered the moment a message
+// arrives), so it does not need to ask every few seconds. When nothing has been waiting for IdlePolicy.IDLE_STOP_MS the service
+// stops itself and leaves a one-minute alarm (IdleWake) that wakes it up again when a message or a sending window comes.
+// GGN Home's own phone queue (legacy) is only the fallback for when Stashr could not be reached; it is asked now and then.
+// A message can be a normal SMS, or "display" mode (the admin chose app-preview): then this phone only shows the OTP.
 class GatewayService : Service() {
 
     @Volatile private var running = false
+    @Volatile private var stoppingForIdle = false
+    @Volatile private var lastWorkAt = 0L
+    /** The soonest sending window the servers reported (seconds), used to time the next wake-up. */
+    @Volatile private var wakeHintSec: Long? = null
+    private val busy = AtomicInteger(0)
     private val workers = ArrayList<Thread>()
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -30,17 +36,28 @@ class GatewayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startInForeground()
-        // If the system or an OEM task-killer stops us, this alarm brings us back.
+        stoppingForIdle = false
+        // A fresh start counts as work: the service gets time to ask the servers what is waiting before it may sleep again.
+        markWork()
+        // Awake now: the sleeping phone's alarm is not needed until the service goes back to sleep.
+        IdleWake.cancel(this)
+        Config.prefs(this).edit().putBoolean(Config.KEY_ACTIVE, true).apply()
+        // If the system or an OEM task-killer stops us while we are working, this alarm brings us back.
         Watchdog.schedule(this, 5 * 60 * 1000L)
         if (!running) {
             running = true
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "smsservice:gateway").apply { acquire() }
-            // The server addresses come from the Stashr registry: read now, then again every 10 minutes (and when every address fails).
+            // Keeper: reads the server addresses from the Stashr registry (every 10 minutes, and when every address fails)
+            // and puts the service to sleep when it has been idle long enough.
             workers.add(Thread {
                 while (running) {
                     try { Registry.refreshIfOld(this) } catch (_: Exception) { }
-                    try { Thread.sleep(60_000L) } catch (_: InterruptedException) { return@Thread }
+                    if (IdlePolicy.shouldStop(System.currentTimeMillis(), lastWorkAt, busy.get() > 0)) {
+                        sleepNow()
+                        return@Thread
+                    }
+                    try { Thread.sleep(5_000L) } catch (_: InterruptedException) { return@Thread }
                 }
             }.also { it.start() })
             for (svc in Config.SERVICES) {
@@ -50,18 +67,36 @@ class GatewayService : Service() {
         return START_STICKY
     }
 
-    // Swiped away from recents: make sure we come straight back.
+    private fun markWork() {
+        lastWorkAt = System.currentTimeMillis()
+    }
+
+    /** Nothing left to do: stop, and leave the alarm that checks again (not when the user pressed Stop). */
+    private fun sleepNow() {
+        if (!Config.prefs(this).getBoolean(Config.KEY_ENABLED, false)) return
+        stoppingForIdle = true
+        Watchdog.cancel(this)
+        IdleWake.schedule(this, IdlePolicy.nextCheckMs(wakeHintSec))
+        stopSelf()
+    }
+
+    // Swiped away from recents: make sure we come straight back (unless we are going to sleep anyway).
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (Config.prefs(this).getBoolean(Config.KEY_ENABLED, false)) Watchdog.schedule(this, 2000L)
+        if (!stoppingForIdle && Config.prefs(this).getBoolean(Config.KEY_ENABLED, false)) Watchdog.schedule(this, 2000L)
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
-        if (Config.prefs(this).getBoolean(Config.KEY_ENABLED, false)) {
-            Watchdog.schedule(this, 5000L)   // killed while it should be running
-        } else {
-            Watchdog.cancel(this)            // user pressed Stop
+        val prefs = Config.prefs(this)
+        when {
+            stoppingForIdle -> { }   // sleeping on purpose: the wake alarm is already set
+            prefs.getBoolean(Config.KEY_ENABLED, false) -> Watchdog.schedule(this, 5000L)   // killed while it should be running
+            else -> {                // user pressed Stop
+                Watchdog.cancel(this)
+                IdleWake.cancel(this)
+            }
         }
+        prefs.edit().putBoolean(Config.KEY_ACTIVE, false).apply()
         running = false
         workers.forEach { it.interrupt() }
         workers.clear()
@@ -77,7 +112,7 @@ class GatewayService : Service() {
         )
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("SMS Service running")
-            .setContentText("SMS sending or OTP display is controlled by the admin")
+            .setContentText("Sending messages. It goes back to sleep by itself when the queue is empty.")
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setOngoing(true)
             .setContentIntent(
@@ -94,7 +129,8 @@ class GatewayService : Service() {
         }
     }
 
-    private class Resp(val code: Int, val body: String, val pending: Int)
+    private fun call(svc: Svc, method: String, path: String, body: String?, deviceId: String, deviceName: String): GatewayHttp.Resp =
+        GatewayHttp.call(this, svc, method, path, body, deviceId, deviceName)
 
     private fun pollLoop(svc: Svc) {
         val prefs = Config.prefs(this)
@@ -106,9 +142,10 @@ class GatewayService : Service() {
         while (running) {
             try {
                 var previewMode = false
-                var allowSmsSend = svc.id != "ggnhome"
-                if (svc.id == "ggnhome") {
-                    // This endpoint reports whether the admin selected app-only OTP display.
+                var allowSmsSend = !svc.legacy
+                if (svc.legacy) {
+                    // GGN Home's own queue (only used when Stashr could not be reached). It reports whether the admin selected
+                    // app-only OTP display.
                     val preview = call(svc, "GET", "/otp-preview", null, deviceId, deviceName)
                     if (preview.code == 200) {
                         prefs.edit().putLong(Config.beatKey(svc), System.currentTimeMillis()).apply()
@@ -127,6 +164,7 @@ class GatewayService : Service() {
                                 if (prefs.getBoolean(seenKey, false)) continue
                                 prefs.edit().putBoolean(seenKey, true).apply()
                                 showOtpNotification(phone, otp)
+                                markWork()
                                 prefs.edit().putInt(Config.sentKey(svc), prefs.getInt(Config.sentKey(svc), 0) + 1).apply()
                                 note(svc, "OTP available for …${phone.takeLast(4)}")
                                 Config.appendLog(this, svc.id, phone, true, "OTP: $otp", id)
@@ -137,9 +175,12 @@ class GatewayService : Service() {
                     }
                 }
 
-                // In preview mode, never claim/send GGN Home messages. Otherwise keep the original SMS flow.
+                // A server that is not a legacy queue is held open for up to LONG_POLL_SEC; the legacy queue is just asked.
+                var pause = if (svc.legacy) IdlePolicy.LEGACY_POLL_MS else 0L
                 if (allowSmsSend) {
-                    val next = call(svc, "GET", "/next", null, deviceId, deviceName)
+                    val startedAt = System.currentTimeMillis()
+                    val path = if (svc.legacy) "/next" else "/next?wait=${IdlePolicy.LONG_POLL_SEC}"
+                    val next = call(svc, "GET", path, null, deviceId, deviceName)
                     failures = 0
                     if (next.code == 200 || next.code == 204) {
                         prefs.edit()
@@ -148,23 +189,17 @@ class GatewayService : Service() {
                             .apply()
                     }
                     if (next.code == 200) {
-                        val job = JSONObject(next.body)
-                        val id = job.getString("id")
-                        val to = job.getString("phoneNumber")
+                        busy.incrementAndGet()
                         try {
-                            sendSms(to, job.getString("message"), id, svc.id)
-                            call(svc, "POST", "/$id/result", """{"status":"sent"}""", deviceId, deviceName)
-                            prefs.edit().putInt(Config.sentKey(svc), prefs.getInt(Config.sentKey(svc), 0) + 1).apply()
-                            note(svc, "Sent to …${to.takeLast(4)}")
-                            Config.appendLog(this, svc.id, to, true, "Sent, waiting for delivery report", id)
-                        } catch (e: Exception) {
-                            val err = JSONObject().put("status", "failed").put("error", e.message ?: "send error")
-                            call(svc, "POST", "/$id/result", err.toString(), deviceId, deviceName)
-                            note(svc, "Send failed: ${e.message}")
-                            Config.appendLog(this, svc.id, to, false, e.message ?: "send error", id)
+                            handleJob(svc, JSONObject(next.body), deviceId, deviceName)
+                        } finally {
+                            busy.decrementAndGet()
+                            markWork()
                         }
                     }
                     if (next.code == 401) note(svc, "Wrong SMS key: set it on this screen")
+                    // A server that answered at once did not hold the request open (an older server, or an error): do not spin.
+                    if (!svc.legacy && next.code != 200 && System.currentTimeMillis() - startedAt < 2000L) pause = 3000L
                 } else if (previewMode) {
                     note(svc, "App OTP display enabled by admin")
                 } else {
@@ -175,10 +210,13 @@ class GatewayService : Service() {
                     lastStatusAt = System.currentTimeMillis()
                     try {
                         val st = call(svc, "GET", "/status", null, deviceId, deviceName)
-                        if (st.code == 200) prefs.edit().putString(Config.statusKey(svc), st.body).apply()
+                        if (st.code == 200) {
+                            prefs.edit().putString(Config.statusKey(svc), st.body).apply()
+                            readWork(svc, st.body)
+                        }
                     } catch (_: Exception) { }
                 }
-                Thread.sleep(3000)
+                if (pause > 0) Thread.sleep(pause)
             } catch (_: InterruptedException) {
                 return
             } catch (e: Exception) {
@@ -186,6 +224,52 @@ class GatewayService : Service() {
                 note(svc, "Server unreachable (${e.javaClass.simpleName})")
                 try { Thread.sleep(minOf(30000L, 3000L * failures)) } catch (_: InterruptedException) { return }
             }
+        }
+    }
+
+    /** The server's /status says whether something is waiting for this phone: that keeps the service awake. */
+    private fun readWork(svc: Svc, body: String) {
+        try {
+            val o = JSONObject(body)
+            when {
+                svc.legacy -> if (o.optBoolean("enabled", true) && o.optInt("pending", 0) > 0) markWork()
+                // A Stashr server older than the relay has no "work" field: stay awake like before.
+                !o.has("work") -> markWork()
+                else -> {
+                    if (o.optBoolean("work", false)) markWork()
+                    val w = o.optLong("wakeInSec", 0L)
+                    wakeHintSec = if (!o.isNull("wakeInSec") && w > 0) w else null
+                }
+            }
+        } catch (_: Exception) { }
+    }
+
+    /** One message from a server: shown as an OTP when it is "display" mode, otherwise sent as an SMS from this SIM. */
+    private fun handleJob(svc: Svc, job: JSONObject, deviceId: String, deviceName: String) {
+        val prefs = Config.prefs(this)
+        val id = job.getString("id")
+        val to = job.getString("phoneNumber")
+        if (job.optString("mode", "sms") == "display") {
+            val text = job.optString("message")
+            val otp = Regex("[A-Z0-9]{4,8}").find(text)?.value ?: text
+            showOtpNotification(to, otp)
+            call(svc, "POST", "/$id/result", """{"status":"sent"}""", deviceId, deviceName)
+            prefs.edit().putInt(Config.sentKey(svc), prefs.getInt(Config.sentKey(svc), 0) + 1).apply()
+            note(svc, "OTP available for …${to.takeLast(4)}")
+            Config.appendLog(this, svc.id, to, true, "OTP: $otp", id)
+            return
+        }
+        try {
+            sendSms(to, job.getString("message"), id, svc.id)
+            call(svc, "POST", "/$id/result", """{"status":"sent"}""", deviceId, deviceName)
+            prefs.edit().putInt(Config.sentKey(svc), prefs.getInt(Config.sentKey(svc), 0) + 1).apply()
+            note(svc, "Sent to …${to.takeLast(4)}")
+            Config.appendLog(this, svc.id, to, true, "Sent, waiting for delivery report", id)
+        } catch (e: Exception) {
+            val err = JSONObject().put("status", "failed").put("error", e.message ?: "send error")
+            call(svc, "POST", "/$id/result", err.toString(), deviceId, deviceName)
+            note(svc, "Send failed: ${e.message}")
+            Config.appendLog(this, svc.id, to, false, e.message ?: "send error", id)
         }
     }
 
@@ -236,51 +320,6 @@ class GatewayService : Service() {
                 .putExtra("qid", queueId).putExtra("to", to).putExtra("svc", svcId),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
         )
-
-    /**
-     * One request to a service. The addresses of that service are tried in order (best first); one that is down, asleep, or not that
-     * server (HTTP 404 / 408 / 5xx / no connection) passes to the next. When all fail, Stashr is asked for the current list.
-     */
-    private fun call(svc: Svc, method: String, path: String, body: String?, deviceId: String, deviceName: String): Resp {
-        var lastError: IOException? = null
-        var lastResp: Resp? = null
-        for (base in Registry.bases(this, svc)) {
-            try {
-                val r = request(method, base + svc.prefix + path, Config.key(this, svc), body, deviceId, deviceName)
-                if (Addresses.tryNext(r.code)) { lastResp = r; continue }
-                Registry.worked(this, svc, base)
-                return r
-            } catch (e: IOException) { lastError = e }
-        }
-        Registry.refreshSoon(this)
-        return lastResp ?: throw (lastError ?: IOException("No server address"))
-    }
-
-    private fun request(method: String, url: String, key: String, body: String?, deviceId: String, deviceName: String): Resp {
-        val c = URL(url).openConnection() as HttpURLConnection
-        try {
-            c.requestMethod = method
-            c.connectTimeout = 15000
-            // The free Shine One server can take about a minute to wake up on the first request.
-            c.readTimeout = 70000
-            c.setRequestProperty("Authorization", "Bearer $key")
-            c.setRequestProperty("X-Device-Id", deviceId)
-            c.setRequestProperty("X-Device-Name", deviceName)
-            c.setRequestProperty("X-App-Version", Config.APP_VERSION)
-            c.setRequestProperty("X-Device-Ready", "1")
-            if (body != null) {
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.outputStream.use { it.write(body.toByteArray()) }
-            }
-            val code = c.responseCode
-            val text = if (code == 200) c.inputStream.bufferedReader().use { it.readText() } else ""
-            val pending = c.getHeaderField("X-Queue-Pending")?.toIntOrNull() ?: -1
-            return Resp(code, text, pending)
-        } finally {
-            c.disconnect()
-        }
-    }
 
     private fun note(svc: Svc, s: String) {
         Config.prefs(this).edit().putString(Config.lastKey(svc), s).apply()

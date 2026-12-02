@@ -3,6 +3,8 @@ require("dotenv").config();
 
 // Two ways to send, picked from env vars:
 //
+// 0. Stashr relay (preferred, when STASHR_SMS_URL and STASHR_SMS_KEY are set): see utils/stashrRelay.js. The local queue
+//    below is then only the fallback for when Stashr cannot be reached.
 // 1. Own gateway (default): device key is SMS_DEVICE_KEY (testing default: test123). The OTP is put in the SmsQueue
 //    collection and our Android app (sms-gateway-app/) polls /sms-gateway/next,
 //    sending the SMS from the phone's SIM.
@@ -36,6 +38,23 @@ async function sendSms(mobileNumber, message, kind = "otp") {
   // Otherwise preserve the existing SMS delivery path (Android SIM or third-party gateway).
   const SmsSetting = require("../models/SmsSetting.model");
   const setting = await SmsSetting.findOne({ key: "ggnhome" }).lean();
+
+  // Preferred path: hand the message to the Stashr server (STASHR_SMS_URL + STASHR_SMS_KEY). Its phones send it, or just show
+  // the OTP when the admin chose app-preview mode. If Stashr cannot be reached the message falls back to the local queue below,
+  // which the phones still drain, so an OTP is never lost just because Stashr is down.
+  const relay = require("./stashrRelay");
+  if (relay.isConfigured() && !useThirdParty()) {
+    const SmsLog = require("../models/SmsLog.model");
+    const phoneNumber = toE164(mobileNumber);
+    const preview = kind === "otp" && Boolean(setting && setting.showOtpOnAndroid === true);
+    try {
+      const out = await relay.send({ phoneNumber, message, mode: preview ? "display" : "sms", ttlSec: kind === "otp" ? 240 : 600, ref: kind });
+      await SmsLog.create({ queueId: `stashr:${out.id}`, phoneNumber, kind, status: preview ? "preview" : "queued" }).catch(() => {});
+      return { id: out.id, relayed: true, preview };
+    } catch (e) {
+      console.error("Stashr SMS relay failed, using the local queue:", (e.response && e.response.status) || e.code || e.message);
+    }
+  }
   if (kind === "otp" && setting && setting.showOtpOnAndroid === true) {
     const SmsQueue = require("../models/SmsQueue.model");
     const SmsLog = require("../models/SmsLog.model");

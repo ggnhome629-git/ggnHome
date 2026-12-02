@@ -12,8 +12,8 @@ android {
         minSdk 24
         targetSdk 34
         // 1.0.0 is the first public release; versionCode only goes up so phones with an earlier build can update.
-        versionCode 6
-        versionName '1.1.0'
+        versionCode 7
+        versionName '1.2.0'
 
         // Addresses of the two servers and the ONE shared SMS_KEY (the GitHub build reads it from the SMS_KEY repo
         // secret; the 'test123' default only works against a non-production server).

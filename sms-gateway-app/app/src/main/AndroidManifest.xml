@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Exact alarms wake the sleeping phone on time, even in Doze. Without them it falls back to inexact alarms. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
 
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
@@ -42,6 +45,10 @@
 
         <receiver
             android:name=".WatchdogReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".IdleWakeReceiver"
             android:exported="false" />
 
         <receiver

@@ -280,8 +280,11 @@ class MainActivity : Activity() {
     private fun onToggle() {
         val prefs = Config.prefs(this)
         if (prefs.getBoolean(Config.KEY_ENABLED, false)) {
-            stopService(Intent(this, GatewayService::class.java))
             prefs.edit().putBoolean(Config.KEY_ENABLED, false).apply()
+            stopService(Intent(this, GatewayService::class.java))
+            // Stop also means: no more wake-ups while the phone sleeps.
+            IdleWake.cancel(this)
+            Watchdog.cancel(this)
             note = ""
             refresh()
             return
@@ -344,18 +347,24 @@ class MainActivity : Activity() {
         val on = prefs.getBoolean(Config.KEY_ENABLED, false)
         val hhmmss = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
+        val awake = prefs.getBoolean(Config.KEY_ACTIVE, false)
         for (svc in Config.SERVICES) {
             val v = views[svc.id] ?: continue
             val beat = prefs.getLong(Config.beatKey(svc), 0L)
-            val fresh = beat != 0L && System.currentTimeMillis() - beat < 15000
+            // The service holds a request open for ~25 seconds (legacy queue: asked every 15), so "fresh" is longer than a poll.
+            val fresh = beat != 0L && System.currentTimeMillis() - beat < 45000
+            // On but not running = the phone is sleeping between jobs and wakes by itself (an alarm about once a minute).
+            val sleeping = on && !awake
             v.pill.text = when {
                 !on -> "STOPPED"
+                sleeping -> "SLEEPING"
                 fresh -> "ONLINE"
                 else -> "CONNECTING…"
             }
             v.pill.background = rounded(
                 when {
                     !on -> Color.parseColor("#8A98A5")
+                    sleeping -> Color.parseColor("#5B7FA6")
                     fresh -> Color.parseColor("#1E9E5A")
                     else -> Color.parseColor("#E0A100")
                 }, 20
@@ -397,6 +406,7 @@ class MainActivity : Activity() {
         }
 
         toggleBtn.text = if (on) "Stop service" else "Start service"
+        if (on && !awake) noteView.text = (note.ifEmpty { "Sleeping to save battery. It wakes by itself when a message or a sending time comes." })
         toggleBtn.background = rounded(if (on) Color.parseColor("#C0392B") else teal, 14)
     }
 

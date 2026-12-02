@@ -10,18 +10,22 @@ import java.util.UUID
 // The two services this phone can send for. Everything about them (limits, times, which phone does what) is managed
 // on the website console; the app only holds the addresses and keys it needs to reach each server.
 // `app` is the name of the service's address list on the Stashr registry; `fallback` is only used when that list was never read.
-class Svc(val id: String, val label: String, val app: String, val fallback: String, val prefix: String, val buildKey: String)
+// `legacy` marks a server that keeps its own phone queue (GGN Home's, used only when Stashr could not be reached): it is asked
+// now and then instead of being held open, because every website message normally arrives through Stashr.
+class Svc(val id: String, val label: String, val app: String, val fallback: String, val prefix: String, val buildKey: String, val legacy: Boolean = false)
 
 object Config {
-    const val APP_VERSION = "1.1.0"
+    const val APP_VERSION = "1.2.0"
 
     val SERVICES = listOf(
-        Svc("ggnhome", "GGN Home", "ggnhome", BuildConfig.GGNHOME_URL.trimEnd('/'), "/sms-gateway", BuildConfig.GGNHOME_KEY),
+        Svc("ggnhome", "GGN Home", "ggnhome", BuildConfig.GGNHOME_URL.trimEnd('/'), "/sms-gateway", BuildConfig.GGNHOME_KEY, legacy = true),
         Svc("shine", "Shine One Estate", "wethree", BuildConfig.SHINE_URL.trimEnd('/'), "/api/sms-gateway", BuildConfig.SHINE_KEY),
     )
 
     private const val PREFS = "gateway"
     const val KEY_ENABLED = "enabled"
+    /** True while the service is awake (running); false while the phone sleeps between jobs (armed, but nothing running). */
+    const val KEY_ACTIVE = "active"
     const val KEY_DEVICE_ID = "device_id"
     const val KEY_LOG = "log"
     const val KEY_SMS_KEY = "sms_key"
