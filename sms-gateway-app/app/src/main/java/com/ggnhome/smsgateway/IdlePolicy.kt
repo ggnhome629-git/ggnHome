@@ -17,9 +17,6 @@ object IdlePolicy {
     /** How long a request to the server is held open waiting for a message. */
     const val LONG_POLL_SEC = 25
 
-    /** The old GGN Home phone queue (only used when Stashr could not be reached) is asked this often while awake. */
-    const val LEGACY_POLL_MS = 15_000L
-
     fun shouldStop(now: Long, lastWorkAt: Long, busy: Boolean): Boolean = !busy && now - lastWorkAt >= IDLE_STOP_MS
 
     /**

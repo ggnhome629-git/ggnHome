@@ -12,18 +12,14 @@ android {
         minSdk 24
         targetSdk 34
         // 1.0.0 is the first public release; versionCode only goes up so phones with an earlier build can update.
-        versionCode 7
-        versionName '1.2.0'
+        versionCode 8
+        versionName '1.3.0'
 
-        // Addresses of the two servers and the ONE shared SMS_KEY (the GitHub build reads it from the SMS_KEY repo
-        // secret; the 'test123' default only works against a non-production server).
-        // Last-resort addresses only: the real ones come from the Stashr registry (lists "ggnhome" and "wethree"), see Registry.kt.
-        // Stashr servers the registry is read from (any one that answers will do).
-        buildConfigField 'String', 'STASHR_SERVERS', "\"${System.getenv('SMS_STASHR_SERVERS') ?: 'https://password-manager-server-xxdr.onrender.com,https://stashr-home-automation.onrender.com,https://stashr-home-automation-gk9p.onrender.com,https://password-manager-server-10od.onrender.com,https://password-manager-server-g305.onrender.com'}\""
-        buildConfigField 'String', 'GGNHOME_URL', "\"${System.getenv('SMS_GGNHOME_URL') ?: 'https://ggnhome-server.onrender.com'}\""
-        buildConfigField 'String', 'GGNHOME_KEY', "\"${System.getenv('SMS_KEY') ?: 'test123'}\""
-        buildConfigField 'String', 'SHINE_URL', "\"${System.getenv('SMS_SHINE_URL') ?: 'https://we-three-api.onrender.com'}\""
-        buildConfigField 'String', 'SHINE_KEY', "\"${System.getenv('SMS_KEY') ?: 'test123'}\""
+        // The phone talks to Stashr only. STASHR_SERVERS: the Stashr servers in the order they are tried (the new server first; the
+        // others are the same Stashr on other hosts), override with the SMS_STASHR_SERVERS env var. STASHR_KEY is the ONE shared
+        // SMS_KEY (the GitHub build reads it from the SMS_KEY repo secret; the 'test123' default only works against a non-production server).
+        buildConfigField 'String', 'STASHR_SERVERS', "\"${System.getenv('SMS_STASHR_SERVERS') ?: 'https://api.130-210-11-74.sslip.io,https://password-manager-server-xxdr.onrender.com,https://stashr-home-automation.onrender.com,https://stashr-home-automation-gk9p.onrender.com,https://password-manager-server-10od.onrender.com,https://password-manager-server-g305.onrender.com'}\""
+        buildConfigField 'String', 'STASHR_KEY', "\"${System.getenv('SMS_KEY') ?: 'test123'}\""
     }
 
     // One key signs every APK: the release key from the build's secrets when it has one (stable updates and

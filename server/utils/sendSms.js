@@ -3,8 +3,8 @@ require("dotenv").config();
 
 // Two ways to send, picked from env vars:
 //
-// 0. Stashr relay (preferred, when STASHR_SMS_URL and STASHR_SMS_KEY are set): see utils/stashrRelay.js. The local queue
-//    below is then only the fallback for when Stashr cannot be reached.
+// 0. Stashr relay (when STASHR_SMS_URL and STASHR_SMS_KEY are set): see utils/stashrRelay.js. Every SMS goes through Stashr and
+//    nowhere else; the local queue below is then used only if you also set SMS_LOCAL_FALLBACK=true.
 // 1. Own gateway (default): device key is SMS_DEVICE_KEY (testing default: test123). The OTP is put in the SmsQueue
 //    collection and our Android app (sms-gateway-app/) polls /sms-gateway/next,
 //    sending the SMS from the phone's SIM.
@@ -39,9 +39,8 @@ async function sendSms(mobileNumber, message, kind = "otp") {
   const SmsSetting = require("../models/SmsSetting.model");
   const setting = await SmsSetting.findOne({ key: "ggnhome" }).lean();
 
-  // Preferred path: hand the message to the Stashr server (STASHR_SMS_URL + STASHR_SMS_KEY). Its phones send it, or just show
-  // the OTP when the admin chose app-preview mode. If Stashr cannot be reached the message falls back to the local queue below,
-  // which the phones still drain, so an OTP is never lost just because Stashr is down.
+  // Hand the message to the Stashr server (STASHR_SMS_URL + STASHR_SMS_KEY). Its phones send it, or just show the OTP when the
+  // admin chose app-preview mode.
   const relay = require("./stashrRelay");
   if (relay.isConfigured() && !useThirdParty()) {
     const SmsLog = require("../models/SmsLog.model");
@@ -52,7 +51,13 @@ async function sendSms(mobileNumber, message, kind = "otp") {
       await SmsLog.create({ queueId: `stashr:${out.id}`, phoneNumber, kind, status: preview ? "preview" : "queued" }).catch(() => {});
       return { id: out.id, relayed: true, preview };
     } catch (e) {
-      console.error("Stashr SMS relay failed, using the local queue:", (e.response && e.response.status) || e.code || e.message);
+      const why = (e.response && e.response.status) || e.code || e.message;
+      // Every SMS goes through Stashr and nowhere else. The old local phone queue is used only if SMS_LOCAL_FALLBACK=true.
+      if (process.env.SMS_LOCAL_FALLBACK !== "true") {
+        console.error("Stashr SMS relay failed:", why);
+        throw new Error("SMS could not be sent: the Stashr SMS server did not accept it");
+      }
+      console.error("Stashr SMS relay failed, using the local queue:", why);
     }
   }
   if (kind === "otp" && setting && setting.showOtpOnAndroid === true) {

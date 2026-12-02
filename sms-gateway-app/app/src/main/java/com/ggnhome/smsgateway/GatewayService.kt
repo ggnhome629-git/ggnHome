@@ -16,11 +16,11 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
 
 // The service is awake only while there is something to do. Every message arrives through the Stashr server (the websites hand
-// their SMS to it): the service holds one request open on Stashr ("long poll", ~25 seconds, answered the moment a message
-// arrives), so it does not need to ask every few seconds. When nothing has been waiting for IdlePolicy.IDLE_STOP_MS the service
-// stops itself and leaves a one-minute alarm (IdleWake) that wakes it up again when a message or a sending window comes.
-// GGN Home's own phone queue (legacy) is only the fallback for when Stashr could not be reached; it is asked now and then.
-// A message can be a normal SMS, or "display" mode (the admin chose app-preview): then this phone only shows the OTP.
+// their SMS to it, and it passes on the We Three lead campaign): the service holds one request open on Stashr ("long poll",
+// ~25 seconds, answered the moment a message arrives), so it does not need to ask every few seconds. When nothing has been
+// waiting for IdlePolicy.IDLE_STOP_MS the service stops itself and leaves a one-minute alarm (IdleWake) that wakes it up again when
+// a message or a sending window comes. A message can be a normal SMS, or "display" mode (the admin chose app-preview): then this
+// phone only shows the OTP.
 class GatewayService : Service() {
 
     @Volatile private var running = false
@@ -141,70 +141,28 @@ class GatewayService : Service() {
 
         while (running) {
             try {
-                var previewMode = false
-                var allowSmsSend = !svc.legacy
-                if (svc.legacy) {
-                    // GGN Home's own queue (only used when Stashr could not be reached). It reports whether the admin selected
-                    // app-only OTP display.
-                    val preview = call(svc, "GET", "/otp-preview", null, deviceId, deviceName)
-                    if (preview.code == 200) {
-                        prefs.edit().putLong(Config.beatKey(svc), System.currentTimeMillis()).apply()
-                        val payload = JSONObject(preview.body)
-                        previewMode = payload.optBoolean("enabled", false)
-                        allowSmsSend = !previewMode
-                        val messages = payload.optJSONArray("messages")
-                        if (previewMode && messages != null) {
-                            for (i in 0 until messages.length()) {
-                                val item = messages.optJSONObject(i) ?: continue
-                                val id = item.optString("id")
-                                val otp = item.optString("otp")
-                                val phone = item.optString("phoneNumber")
-                                if (id.isBlank() || otp.isBlank()) continue
-                                val seenKey = "otp_seen_$id"
-                                if (prefs.getBoolean(seenKey, false)) continue
-                                prefs.edit().putBoolean(seenKey, true).apply()
-                                showOtpNotification(phone, otp)
-                                markWork()
-                                prefs.edit().putInt(Config.sentKey(svc), prefs.getInt(Config.sentKey(svc), 0) + 1).apply()
-                                note(svc, "OTP available for …${phone.takeLast(4)}")
-                                Config.appendLog(this, svc.id, phone, true, "OTP: $otp", id)
-                            }
-                        }
-                    } else if (preview.code == 401) {
-                        note(svc, "Wrong SMS key: set it on this screen")
+                // Held open on Stashr for up to LONG_POLL_SEC and answered the moment a message arrives.
+                val startedAt = System.currentTimeMillis()
+                val next = call(svc, "GET", "/next?wait=${IdlePolicy.LONG_POLL_SEC}", null, deviceId, deviceName)
+                failures = 0
+                if (next.code == 200 || next.code == 204) {
+                    prefs.edit()
+                        .putLong(Config.beatKey(svc), System.currentTimeMillis())
+                        .putInt(Config.queueKey(svc), next.pending)
+                        .apply()
+                }
+                if (next.code == 200) {
+                    busy.incrementAndGet()
+                    try {
+                        handleJob(svc, JSONObject(next.body), deviceId, deviceName)
+                    } finally {
+                        busy.decrementAndGet()
+                        markWork()
                     }
                 }
-
-                // A server that is not a legacy queue is held open for up to LONG_POLL_SEC; the legacy queue is just asked.
-                var pause = if (svc.legacy) IdlePolicy.LEGACY_POLL_MS else 0L
-                if (allowSmsSend) {
-                    val startedAt = System.currentTimeMillis()
-                    val path = if (svc.legacy) "/next" else "/next?wait=${IdlePolicy.LONG_POLL_SEC}"
-                    val next = call(svc, "GET", path, null, deviceId, deviceName)
-                    failures = 0
-                    if (next.code == 200 || next.code == 204) {
-                        prefs.edit()
-                            .putLong(Config.beatKey(svc), System.currentTimeMillis())
-                            .putInt(Config.queueKey(svc), next.pending)
-                            .apply()
-                    }
-                    if (next.code == 200) {
-                        busy.incrementAndGet()
-                        try {
-                            handleJob(svc, JSONObject(next.body), deviceId, deviceName)
-                        } finally {
-                            busy.decrementAndGet()
-                            markWork()
-                        }
-                    }
-                    if (next.code == 401) note(svc, "Wrong SMS key: set it on this screen")
-                    // A server that answered at once did not hold the request open (an older server, or an error): do not spin.
-                    if (!svc.legacy && next.code != 200 && System.currentTimeMillis() - startedAt < 2000L) pause = 3000L
-                } else if (previewMode) {
-                    note(svc, "App OTP display enabled by admin")
-                } else {
-                    note(svc, "Could not confirm OTP mode; SMS sending paused")
-                }
+                if (next.code == 401) note(svc, "Wrong SMS key: set it on this screen")
+                // A server that answered at once did not hold the request open (an error, or a server without the SMS service): do not spin.
+                val pause = if (next.code != 200 && System.currentTimeMillis() - startedAt < 2000L) 3000L else 0L
 
                 if (System.currentTimeMillis() - lastStatusAt > 20_000L) {
                     lastStatusAt = System.currentTimeMillis()
@@ -212,7 +170,7 @@ class GatewayService : Service() {
                         val st = call(svc, "GET", "/status", null, deviceId, deviceName)
                         if (st.code == 200) {
                             prefs.edit().putString(Config.statusKey(svc), st.body).apply()
-                            readWork(svc, st.body)
+                            readWork(st.body)
                         }
                     } catch (_: Exception) { }
                 }
@@ -227,20 +185,15 @@ class GatewayService : Service() {
         }
     }
 
-    /** The server's /status says whether something is waiting for this phone: that keeps the service awake. */
-    private fun readWork(svc: Svc, body: String) {
+    /** Stashr's /status says whether something is waiting for this phone: that keeps the service awake. */
+    private fun readWork(body: String) {
         try {
             val o = JSONObject(body)
-            when {
-                svc.legacy -> if (o.optBoolean("enabled", true) && o.optInt("pending", 0) > 0) markWork()
-                // A Stashr server older than the relay has no "work" field: stay awake like before.
-                !o.has("work") -> markWork()
-                else -> {
-                    if (o.optBoolean("work", false)) markWork()
-                    val w = o.optLong("wakeInSec", 0L)
-                    wakeHintSec = if (!o.isNull("wakeInSec") && w > 0) w else null
-                }
-            }
+            // A server without the SMS service has no "work" field: stay awake like before.
+            if (!o.has("work")) { markWork(); return }
+            if (o.optBoolean("work", false)) markWork()
+            val w = o.optLong("wakeInSec", 0L)
+            wakeHintSec = if (!o.isNull("wakeInSec") && w > 0) w else null
         } catch (_: Exception) { }
     }
 

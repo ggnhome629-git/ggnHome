@@ -20,9 +20,13 @@ object Registry {
     fun updatedKey() = "reg_at"
     fun goodKey(s: Svc) = "good_${s.id}"
 
-    /** The addresses to try for a service, best first. */
+    /**
+     * The addresses to try for a service, best first. Stashr itself is reached through the servers built into the app
+     * (BuildConfig.STASHR_SERVERS, in that order, the new server first); the one that worked last goes first.
+     */
     fun bases(ctx: Context, svc: Svc): List<String> {
         val p = Config.prefs(ctx)
+        if (svc.id == "stashr") return Addresses.order(Addresses.stashrServers(BuildConfig.STASHR_SERVERS), emptyList(), p.getString(goodKey(svc), null))
         val saved = try { JSONArray(p.getString(regKey(svc), "[]")).let { a -> (0 until a.length()).map { a.getString(it) } } } catch (_: Exception) { emptyList() }
         return Addresses.order(saved, listOf(svc.fallback), p.getString(goodKey(svc), null))
     }
@@ -41,6 +45,7 @@ object Registry {
         val p = Config.prefs(ctx)
         var any = false
         for (svc in Config.SERVICES) {
+            if (svc.id == "stashr") continue   // Stashr is reached through the built-in list, there is nothing to read
             for (stashr in Addresses.stashrServers(BuildConfig.STASHR_SERVERS)) {
                 val urls = try { read(stashr, svc.app) } catch (_: Exception) { null } ?: continue
                 p.edit().putString(regKey(svc), JSONArray(urls).toString()).apply()

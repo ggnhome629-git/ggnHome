@@ -61,20 +61,32 @@ describe("with the Stashr relay set up", () => {
     expect(axios.post.mock.calls[1][0]).toBe("https://stashr-b.example/api/sms-relay/send");
   });
 
-  it("falls back to the local phone queue when no Stashr server answers, so an OTP is not lost", async () => {
+  it("fails (and queues nothing locally) when no Stashr server answers: every SMS goes through Stashr only", async () => {
     axios.post.mockRejectedValue(Object.assign(new Error("down"), { code: "ECONNREFUSED" }));
     const { sendSms } = load();
-    const out = await sendSms("9876543210", "Your code is 1111", "otp");
-    expect(out._id).toBe("q1");
-    expect(SmsQueue.create).toHaveBeenCalledWith(expect.objectContaining({ phoneNumber: "+919876543210", message: "Your code is 1111" }));
+    await expect(sendSms("9876543210", "Your code is 1111", "otp")).rejects.toThrow(/Stashr/);
+    expect(SmsQueue.create).not.toHaveBeenCalled();
   });
 
-  it("does not hammer the other server for a request Stashr rejected (bad key / bad number), and still falls back", async () => {
+  it("uses the old local queue as a fallback only when SMS_LOCAL_FALLBACK=true", async () => {
+    process.env.SMS_LOCAL_FALLBACK = "true";
+    try {
+      axios.post.mockRejectedValue(Object.assign(new Error("down"), { code: "ECONNREFUSED" }));
+      const { sendSms } = load();
+      const out = await sendSms("9876543210", "Your code is 1111", "otp");
+      expect(out._id).toBe("q1");
+      expect(SmsQueue.create).toHaveBeenCalledWith(expect.objectContaining({ phoneNumber: "+919876543210", message: "Your code is 1111" }));
+    } finally {
+      delete process.env.SMS_LOCAL_FALLBACK;
+    }
+  });
+
+  it("does not hammer the other server for a request Stashr rejected (bad key / bad number)", async () => {
     axios.post.mockRejectedValue(Object.assign(new Error("401"), { response: { status: 401 } }));
     const { sendSms } = load();
-    await sendSms("9876543210", "x");
+    await expect(sendSms("9876543210", "x")).rejects.toThrow();
     expect(axios.post).toHaveBeenCalledTimes(1);
-    expect(SmsQueue.create).toHaveBeenCalled();
+    expect(SmsQueue.create).not.toHaveBeenCalled();
   });
 
   it("moves on to the next server on a 5xx or 404", async () => {
@@ -85,7 +97,7 @@ describe("with the Stashr relay set up", () => {
 });
 
 describe("without the Stashr relay", () => {
-  it("keeps using the local phone queue exactly as before", async () => {
+  it("keeps using the local phone queue exactly as before (nothing is configured yet)", async () => {
     const { sendSms } = load();
     await sendSms("9876543210", "Your code is 2222", "otp");
     expect(axios.post).not.toHaveBeenCalled();

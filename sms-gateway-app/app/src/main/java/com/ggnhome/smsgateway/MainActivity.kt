@@ -351,7 +351,7 @@ class MainActivity : Activity() {
         for (svc in Config.SERVICES) {
             val v = views[svc.id] ?: continue
             val beat = prefs.getLong(Config.beatKey(svc), 0L)
-            // The service holds a request open for ~25 seconds (legacy queue: asked every 15), so "fresh" is longer than a poll.
+            // The service holds a request open for ~25 seconds, so "fresh" is longer than a poll.
             val fresh = beat != 0L && System.currentTimeMillis() - beat < 45000
             // On but not running = the phone is sleeping between jobs and wakes by itself (an alarm about once a minute).
             val sleeping = on && !awake

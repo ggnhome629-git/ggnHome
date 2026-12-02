@@ -50,15 +50,12 @@ object IdleWake {
                 if (r.code != 200) continue
                 Config.prefs(ctx).edit().putString(Config.statusKey(svc), r.body).apply()
                 val o = JSONObject(r.body)
-                when {
-                    svc.legacy -> if (o.optBoolean("enabled", true) && o.optInt("pending", 0) > 0) work = true
-                    // A Stashr server older than the relay has no "work" field: stay awake like before.
-                    !o.has("work") -> work = true
-                    else -> {
-                        if (o.optBoolean("work", false)) work = true
-                        val w = o.optLong("wakeInSec", 0L)
-                        if (!o.isNull("wakeInSec") && w > 0 && (wake == null || w < wake!!)) wake = w
-                    }
+                // A Stashr server without the SMS service has no "work" field: stay awake like before.
+                if (!o.has("work")) work = true
+                else {
+                    if (o.optBoolean("work", false)) work = true
+                    val w = o.optLong("wakeInSec", 0L)
+                    if (!o.isNull("wakeInSec") && w > 0 && (wake == null || w < wake!!)) wake = w
                 }
             } catch (_: Exception) {
                 // Offline or the server is asleep: try again at the next alarm.

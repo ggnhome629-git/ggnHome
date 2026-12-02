@@ -7,19 +7,17 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
-// The two services this phone can send for. Everything about them (limits, times, which phone does what) is managed
-// on the website console; the app only holds the addresses and keys it needs to reach each server.
-// `app` is the name of the service's address list on the Stashr registry; `fallback` is only used when that list was never read.
-// `legacy` marks a server that keeps its own phone queue (GGN Home's, used only when Stashr could not be reached): it is asked
-// now and then instead of being held open, because every website message normally arrives through Stashr.
-class Svc(val id: String, val label: String, val app: String, val fallback: String, val prefix: String, val buildKey: String, val legacy: Boolean = false)
+// The one server this phone talks to: Stashr. Every SMS (GGN Home's OTPs, Shine One's, the We Three lead campaign) is handed to
+// Stashr and reaches the phone from there; nothing else is contacted. Everything about the sending (limits, times, which phone
+// does what) is managed on Stashr / the website console; the app only holds the address list and the key it needs to reach Stashr.
+// `app` is the name of the service's address list; `fallback` is the address built into the app.
+class Svc(val id: String, val label: String, val app: String, val fallback: String, val prefix: String, val buildKey: String)
 
 object Config {
-    const val APP_VERSION = "1.2.0"
+    const val APP_VERSION = "1.3.0"
 
     val SERVICES = listOf(
-        Svc("ggnhome", "GGN Home", "ggnhome", BuildConfig.GGNHOME_URL.trimEnd('/'), "/sms-gateway", BuildConfig.GGNHOME_KEY, legacy = true),
-        Svc("shine", "Shine One Estate", "wethree", BuildConfig.SHINE_URL.trimEnd('/'), "/api/sms-gateway", BuildConfig.SHINE_KEY),
+        Svc("stashr", "Stashr", "stashr", Addresses.stashrServers(BuildConfig.STASHR_SERVERS).firstOrNull().orEmpty(), "/api/sms-gateway", BuildConfig.STASHR_KEY),
     )
 
     private const val PREFS = "gateway"
