@@ -196,10 +196,26 @@ const remember = async (cacheKey, seconds, loader) => {
   return value;
 };
 
+/** Like remember, but also says whether it was a hit, and many requests for the same missing key share one database read. */
+const loading = new Map();
+const getOrSet = async (cacheKey, seconds, loader) => {
+  const cached = await get(cacheKey);
+  if (cached !== null) return { value: cached, hit: true };
+  if (!loading.has(cacheKey)) {
+    loading.set(cacheKey, (async () => {
+      const value = await loader();
+      if (value !== undefined && value !== null) await set(cacheKey, value, seconds);
+      return value;
+    })().finally(() => loading.delete(cacheKey)));
+  }
+  return { value: await loading.get(cacheKey), hit: false };
+};
+
 module.exports = {
   key,
   get,
   set,
+  getOrSet,
   del,
   invalidate,
   invalidateSoon,
